@@ -2697,6 +2697,35 @@ bool cache_entry_info::same_source_as(const cache_entry_info& other) const
   return matches_parquet_files(other.resolved_file_paths);
 }
 
+namespace {
+// Pinned-entry lookup by parquet file set, with the query side canonicalized ONCE per lookup.
+// cache_entry_info::matches_parquet_files canonicalizes the query's paths (weakly_canonical =
+// filesystem syscalls) and copies + sorts both lists on every call, and the lookups below call it
+// once per pinned entry, so a scan's cost grew with the number of pinned tables (E102).
+std::vector<std::string> canonical_sorted_scan_files(std::span<std::string const> files)
+{
+  std::vector<std::string> out{files.begin(), files.end()};
+  op::scan::canonicalize_scan_file_paths(out);
+  std::ranges::sort(out);
+  return out;
+}
+
+// Same answer as e.matches_parquet_files(files), given
+// canonical_sorted == canonical_sorted_scan_files(files) and raw_size == files.size().
+bool matches_canonical_sorted_files(cache_entry_info const& e,
+                                    std::span<std::string const> canonical_sorted,
+                                    std::size_t raw_size)
+{
+  auto const& stored = e.resolved_file_paths;
+  if (raw_size == 0 || stored.empty()) { return false; }
+  if (raw_size != stored.size()) { return false; }
+  if (stored.size() == 1) { return stored.front() == canonical_sorted.front(); }
+  auto these_files = stored;
+  std::ranges::sort(these_files);
+  return std::ranges::equal(these_files, canonical_sorted);
+}
+}  // namespace
+
 bool cache_entry_info::matches_parquet_files(std::span<std::string const> files) const
 {
   if (files.empty() || resolved_file_paths.empty()) { return false; }
@@ -3453,9 +3482,14 @@ std::optional<std::string> sirius_scan_manager::pinned_entry_name_for_superseded
 std::shared_ptr<const pinned_entry> sirius_scan_manager::find_pinned_entry_for_parquet_files(
   std::span<std::string const> resolved_file_paths) const
 {
+  // Canonicalize the query's files once, outside the lock, instead of once per pinned entry.
+  if (resolved_file_paths.empty()) { return nullptr; }
+  auto const canonical = canonical_sorted_scan_files(resolved_file_paths);
   std::lock_guard pin_lk{_pinned_entries_mutex};
   for (auto const& [name, entry] : _pinned_entries) {
-    if (entry->cache_info.matches_parquet_files(resolved_file_paths)) { return entry; }
+    if (matches_canonical_sorted_files(entry->cache_info, canonical, resolved_file_paths.size())) {
+      return entry;
+    }
   }
   return nullptr;
 }
@@ -3771,8 +3805,23 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
     }
   }
 
+  // For a parquet scan, canonicalize its file set once and skip entries with a different file set
+  // before can_serve_with_columns (which would canonicalize the scan's paths again per entry). An
+  // entry skipped here is one can_serve_with_columns would reject on the file-set check anyway.
+  auto const* parquet_info =
+    dynamic_cast<op::scan::parquet_ingestible_table_info const*>(&table_info);
+  std::vector<std::string> parquet_canonical;
+  if (parquet_info != nullptr) {
+    parquet_canonical = canonical_sorted_scan_files(parquet_info->resolved_file_paths);
+  }
+
   for (auto const& [pinned_name, entry_ptr] : snapshot) {
     auto const& entry = *entry_ptr;
+    if (parquet_info != nullptr &&
+        !matches_canonical_sorted_files(
+          entry.cache_info, parquet_canonical, parquet_info->resolved_file_paths.size())) {
+      continue;
+    }
     // Identity + serviceability gate: empty when this cache cannot serve the scan
     // (wrong format / file-set / table, or missing a requested column).
     if (entry.cache_info.can_serve_with_columns(table_info).empty()) { continue; }
