@@ -21,7 +21,9 @@
 #include "data/convertible_gpu_pipeline_task.hpp"
 #include "downgrade/spill_policy.hpp"
 #include "log/logging.hpp"
+#include "memory/budget.hpp"
 #include "memory/reservation_headroom.hpp"
+#include "memory/shared_uploads.hpp"
 
 #include <nvtx3/nvtx3.hpp>
 
@@ -590,7 +592,18 @@ void downgrade_executor::monitor_loop()
       // the log every monitor_period (~100x/s by default) forever. Skipping the cycle backs
       // off cleanly; because this is re-checked every cycle the monitor resumes the instant host
       // frees or pressure drops -- there is no latched state to get wedged on.
-      if (has_viable_downgrade_target()) {
+      // One-budget controller: retained cache copies give way before working batches spill. Only a
+      // shortfall the cache cannot cover is pressure (the margin then grows).
+      bool cache_covered = false;
+      if (::sirius::memory::budget::enabled()) {
+        auto const want = _memory_space->get_amount_to_downgrade();
+        cache_covered   = want > 0 && ::sirius::memory::retained_bytes() > 0 &&
+                        ::sirius::memory::reclaim_retained(want) >= want;
+        if (!cache_covered) { ::sirius::memory::budget::pressure('D'); }
+      }
+      if (cache_covered) {
+        backed_off = false;
+      } else if (has_viable_downgrade_target()) {
         backed_off    = false;
         size_t amount = _memory_space->get_amount_to_downgrade();
         if (amount > 0) {

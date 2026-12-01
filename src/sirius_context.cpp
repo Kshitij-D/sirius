@@ -15,6 +15,7 @@
  */
 
 #include "sirius_context.hpp"
+#include "memory/budget.hpp"
 
 #include "config.hpp"
 #include "cucascade/memory/memory_reservation_manager.hpp"
@@ -1235,6 +1236,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   if (auto gpus = memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
       !gpus.empty()) {
     sirius::sched::bind_gpu_space(gpus.front());
+    sirius::memory::budget::bind(gpus.front());
     for (auto const* sp : gpus) {
       if (!sirius::memory::evictable_trigger_enabled()) { continue; }
       if (auto const* c = sirius::memory::resident_counter(sp)) { sp->set_resident_counter(c); }

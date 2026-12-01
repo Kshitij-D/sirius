@@ -1,3 +1,4 @@
+#include "memory/budget.hpp"
 #include "memory/shared_uploads.hpp"
 
 #include "data/sirius_converter_registry.hpp"
@@ -19,6 +20,7 @@
 #include <future>
 #include <chrono>
 #include <list>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -160,7 +162,10 @@ cache& the_cache()
       x->elastic = true;
       // SIRIUS_SHARE_ELASTIC_NOMARGIN=1: HeavyDB-style (working memory evicts cache on demand, no admission margin).
       if (auto const* nm = std::getenv("SIRIUS_SHARE_ELASTIC_NOMARGIN"); nm != nullptr && *nm == '1') { x->margin = 0; }
-      std::fprintf(stderr, "[share-upload] elastic retention, cap %zu, margin %zu\n", x->budget, x->margin);
+      // One-budget controller: no fixed cap; retention is judged against the one budget and its margin.
+      if (budget::enabled()) { x->budget = std::numeric_limits<std::size_t>::max() / 4; }
+      std::fprintf(stderr, "[share-upload] elastic retention, cap %zu, margin %zu%s\n", x->budget, x->margin,
+                   budget::enabled() ? " (controller: one budget, no fixed cap)" : "");
     }
     if (auto const* t = std::getenv("SIRIUS_SHARE_TRACE"); t != nullptr && *t != '\0') {
       x->trace      = true;
@@ -232,6 +237,11 @@ void trace_read(cache& c, const column_key& key, char ev, std::size_t bytes)
 bool elastic_admit(cache& c, std::size_t bytes, std::size_t available)
 {
   if (!c.elastic || c.margin == 0) { return true; }
+  if (budget::enabled()) {
+    if (budget::may_retain()) { return true; }
+    c.elastic_skips.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
   auto const now = std::chrono::steady_clock::now();
   if (c.margin > (std::size_t{1} << 30) && now - c.last_pressure > std::chrono::seconds(30)) {
     c.margin /= 2;
@@ -506,7 +516,7 @@ std::size_t reclaim_retained(std::size_t bytes)
 {
   auto& c = the_cache();
   std::lock_guard lk(c.mu);
-  if (c.margin != 0) { c.margin = std::min(c.margin * 2, std::size_t{16} << 30); }
+  if (c.margin != 0 && !budget::enabled()) { c.margin = std::min(c.margin * 2, std::size_t{16} << 30); }
   c.last_pressure = std::chrono::steady_clock::now();
   c.reclaim_events.fetch_add(1, std::memory_order_relaxed);
   std::size_t freed = 0;

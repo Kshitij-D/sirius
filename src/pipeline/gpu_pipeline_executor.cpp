@@ -16,6 +16,7 @@
 
 #include "pipeline/gpu_pipeline_executor.hpp"
 #include "pipeline/sched_policy.hpp"
+#include "memory/budget.hpp"
 #include "memory/resident_ledger.hpp"
 #include "memory/shared_uploads.hpp"
 
@@ -321,6 +322,7 @@ void gpu_pipeline_executor::process_task(
     }
     if (!reservation || reservation->size() < bytes_needs) {
       reservation.reset();
+      if (memory::budget::enabled()) { memory::budget::pressure('R'); }  // refused after the gate admitted
       if (memory::elastic_enabled()) {  // retained copies give way before the task waits
         auto const headroom = memory::gpu_reservation_headroom(*_memory_space);
         if (bytes_needs > headroom) { memory::reclaim_retained(bytes_needs - headroom); }
@@ -506,7 +508,12 @@ void gpu_pipeline_executor::process_task(
               ex.what());
 
             if (memory::elastic_enabled() && dynamic_cast<oom_reschedule_exception*>(&ex)) {
-              memory::reclaim_retained(std::size_t{2} << 30);  // an OOM: give back 2 GiB of retained copies
+              if (memory::budget::enabled()) {  // one budget: an OOM is pressure; drop M bytes of cache
+                memory::budget::pressure('O');
+                memory::reclaim_retained(memory::budget::margin());
+              } else {
+                memory::reclaim_retained(std::size_t{2} << 30);  // an OOM: give back 2 GiB of retained copies
+              }
             }
             auto intermediate_data = ex.release_intermediate_data();
             if (auto pipelineable_data =

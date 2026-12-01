@@ -1,5 +1,6 @@
 #include "pipeline/sched_policy.hpp"
 
+#include "memory/budget.hpp"
 #include "memory/resident_ledger.hpp"
 
 #include "parallel/task.hpp"
@@ -542,12 +543,23 @@ bool task_may_dispatch(parallel::itask const& task, bool& scan_blocked) noexcept
   if (!ids_of(task, id)) { return true; }
   std::lock_guard lk(s.mu);
   announce(s);
-  if (s.running == 0) { return true; }  // progress: something always runs
+  bool const ctl = memory::budget::enabled() && s.kind == policy_kind::rapids;
+  if (s.running == 0) {  // progress: something always runs
+    if (ctl) {  // one budget: retained copies give way to the task's estimate first
+      auto est = rapids_estimate(s, id);
+      if (baseline_v2()) { est = std::min(std::max(est, retry_floor_of(task)), capacity(s)); }
+      memory::budget::make_room(est, true);
+      task.sched_pred = est;
+    }
+    return true;
+  }
   bool fits = false;
   if (s.kind == policy_kind::rapids) {
     auto est = rapids_estimate(s, id);
     if (baseline_v2()) { est = std::min(std::max(est, retry_floor_of(task)), capacity(s)); }
-    fits           = s.granted + est <= capacity(s);
+    // One budget: est + margin must fit beside resident (incl. cache) and the running tasks'
+    // predicted bytes, after unheld cache copies give way.
+    fits           = ctl ? memory::budget::make_room(est, false) : s.granted + est <= capacity(s);
     if (!fits) { scan_blocked = true; }  // head-of-line blocking, no backfill
     task.sched_pred = est;
   } else {
@@ -571,6 +583,7 @@ void on_task_dispatched(parallel::itask& task) noexcept
   std::size_t const g = std::max<std::size_t>(task.sched_pred, 1);
   task.sched_grant    = g;
   s.granted += g;
+  if (memory::budget::enabled()) { memory::budget::add_predicted(g); }
   ++s.running;
   if (s.kind == policy_kind::rapids) { s.stage_active[stage_key(id)].push_back(g); }
   s.dispatches.fetch_add(1, std::memory_order_relaxed);
@@ -582,6 +595,7 @@ void on_task_released(parallel::itask& task) noexcept
   if (task.sched_grant == 0) { return; }
   std::lock_guard lk(s.mu);
   s.granted -= std::min(s.granted, task.sched_grant);
+  if (memory::budget::enabled()) { memory::budget::sub_predicted(task.sched_grant); }
   if (s.running > 0) { --s.running; }
   if (s.kind == policy_kind::rapids) {
     task_ids id;
