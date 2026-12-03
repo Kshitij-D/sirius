@@ -73,6 +73,10 @@ std::size_t reclaim_retained(std::size_t bytes);
 
 /// Bytes of retained copies (charged as resident; reclaimable under the elastic policy).
 std::size_t retained_bytes() noexcept;
+/// One-budget controller mode 2 (budget.hpp R1): drop unheld retained copies for about `bytes`, keeping at least
+/// `floor` unheld bytes; with `all_or_nothing`, drop nothing unless max(0, unheld - floor) >= bytes. Dropped keys join
+/// the ghost list. `unheld` returns the unheld retained bytes before any drop. Returns the bytes dropped.
+std::size_t reclaim_retained_above(std::size_t bytes, std::size_t floor, bool all_or_nothing, std::size_t& unheld);
 
 /// Count one resident-first pick (`resident` = the chosen chunk had retained bytes).
 void note_resident_first_pick(bool resident) noexcept;

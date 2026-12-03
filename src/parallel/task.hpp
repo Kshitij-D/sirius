@@ -121,6 +121,7 @@ class itask {
   mutable std::size_t sched_pred = 0;
   std::chrono::steady_clock::time_point sched_start{};
   std::chrono::steady_clock::time_point sched_wait_since{};  // first refused reservation
+  mutable bool sched_floor_lowered = false;  // SIRIUS_CONTROLLER=2 (R4): the cache floor was lowered for this task
   exec::query_lifecycle_registry::memory_wait_guard memory_wait_activity;
 
   // Execution function.

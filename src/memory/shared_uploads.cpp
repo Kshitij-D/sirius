@@ -405,6 +405,7 @@ std::shared_ptr<cudf::column> acquire(cache& c,
   }
   c.uploads.fetch_add(1, std::memory_order_relaxed);
   c.bytes_uploaded.fetch_add(col->alloc_size(), std::memory_order_relaxed);
+  if (budget::floor_enabled()) { budget::note_upload(column_key_hash{}(key), col->alloc_size()); }  // meter, R3
   auto const available = c.elastic ? space.get_available_memory() : std::size_t{0};
   {
     std::lock_guard lk(c.mu);
@@ -417,6 +418,7 @@ std::shared_ptr<cudf::column> acquire(cache& c,
     trace_read(c, key, 'U', col->alloc_size());
     if (!elastic_admit(c, col->alloc_size(), available)) {
       // not retained: the copy lives while its scans hold it
+      if (budget::floor_enabled()) { budget::note_ghost(column_key_hash{}(key), col->alloc_size()); }
     } else if (c.plan_policy) {
       plan_retain(c, key, col);
     } else {
@@ -535,6 +537,54 @@ std::size_t reclaim_retained(std::size_t bytes)
         continue;
       }
       auto const sz = it->second->alloc_size();
+      freed += sz;
+      c.retained_bytes -= sz;
+      chunk_adjust(c, it->first.allocation, sz, false);
+      c.lru_pos.erase(it->first);
+      it = c.lru.erase(it);
+    }
+  }
+  c.reclaimed_bytes.fetch_add(freed, std::memory_order_relaxed);
+  return freed;
+}
+
+std::size_t reclaim_retained_above(std::size_t bytes, std::size_t floor, bool all_or_nothing, std::size_t& unheld)
+{
+  auto& c = the_cache();
+  std::lock_guard lk(c.mu);
+  unheld = 0;
+  if (c.plan_policy) {
+    for (auto const& kv : c.planned) {
+      if (kv.second.column.use_count() == 1) { unheld += kv.second.column->alloc_size(); }
+    }
+  } else {
+    for (auto const& kv : c.lru) {
+      if (kv.second.use_count() == 1) { unheld += kv.second->alloc_size(); }
+    }
+  }
+  auto const allowance = unheld > floor ? unheld - floor : 0;
+  if (bytes == 0 || allowance == 0 || (all_or_nothing && allowance < bytes)) { return 0; }
+  c.last_pressure = std::chrono::steady_clock::now();
+  c.reclaim_events.fetch_add(1, std::memory_order_relaxed);
+  std::size_t freed = 0;
+  if (c.plan_policy) {
+    for (auto it = c.plan_index.begin(); it != c.plan_index.end() && freed < bytes;) {
+      auto slot = c.planned.find(column_key{std::get<2>(*it), std::get<3>(*it)});
+      ++it;
+      if (slot == c.planned.end() || slot->second.column.use_count() > 1) { continue; }  // a scan holds it
+      auto const sz = slot->second.column->alloc_size();
+      budget::note_ghost(column_key_hash{}(slot->first), sz);
+      freed += sz;
+      plan_drop(c, slot);
+    }
+  } else {
+    for (auto it = c.lru.begin(); it != c.lru.end() && freed < bytes;) {
+      if (it->second.use_count() > 1) {
+        ++it;
+        continue;
+      }
+      auto const sz = it->second->alloc_size();
+      budget::note_ghost(column_key_hash{}(it->first), sz);
       freed += sz;
       c.retained_bytes -= sz;
       chunk_adjust(c, it->first.allocation, sz, false);

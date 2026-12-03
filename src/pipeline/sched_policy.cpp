@@ -548,7 +548,11 @@ bool task_may_dispatch(parallel::itask const& task, bool& scan_blocked) noexcept
     if (ctl) {  // one budget: retained copies give way to the task's estimate first
       auto est = rapids_estimate(s, id);
       if (baseline_v2()) { est = std::min(std::max(est, retry_floor_of(task)), capacity(s)); }
-      memory::budget::make_room(est, true);
+      if (memory::budget::floor_enabled()) {
+        memory::budget::make_room_floor(est, true, task.sched_floor_lowered);
+      } else {
+        memory::budget::make_room(est, true);
+      }
       task.sched_pred = est;
     }
     return true;
@@ -559,7 +563,10 @@ bool task_may_dispatch(parallel::itask const& task, bool& scan_blocked) noexcept
     if (baseline_v2()) { est = std::min(std::max(est, retry_floor_of(task)), capacity(s)); }
     // One budget: est + margin must fit beside resident (incl. cache) and the running tasks'
     // predicted bytes, after unheld cache copies give way.
-    fits           = ctl ? memory::budget::make_room(est, false) : s.granted + est <= capacity(s);
+    // Mode 2: unheld copies drop only down to the protected cache floor, all or nothing (R1, R4).
+    fits = !ctl                                ? s.granted + est <= capacity(s)
+           : memory::budget::floor_enabled() ? memory::budget::make_room_floor(est, false, task.sched_floor_lowered)
+                                               : memory::budget::make_room(est, false);
     if (!fits) { scan_blocked = true; }  // head-of-line blocking, no backfill
     task.sched_pred = est;
   } else {
